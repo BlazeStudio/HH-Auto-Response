@@ -24,8 +24,8 @@ for stream in (sys.stdout, sys.stderr):  # кириллица в консоли 
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
-from mock_hh import (DOCUMENTS, RESUME_ID, FakeLlm, MockChat, MockHh, YES_NO_DOCUMENTS, use_mock, vacancy,  # noqa: E402
-                     write_config)
+from mock_hh import (CITY, DOCUMENTS, OTHER_RESUME_ID, RESUME_ID, FakeLlm, MockChat, MockHh,  # noqa: E402
+                     YES_NO_DOCUMENTS, use_mock, vacancy, write_config)
 
 from hh_auto.app import EXIT_FATAL, EXIT_OK, fetch_resume, run_background, run_chats, run_market, run_responses  # noqa: E402
 from hh_auto.core import control  # noqa: E402
@@ -525,9 +525,67 @@ def part_captcha_telegram() -> None:
         check("капча в Telegram: оба отклика засчитаны", stats.applied == 2, f"отправлено {stats.applied}")
 
 
+def part_resume_selection() -> None:
+    mock = MockHh(pages=[[
+        vacancy(171, "Отклик с выбором резюме", "modal"),
+        vacancy(172, "Отклик с анкетой", "questions", questions=[{"kind": "text", "text": CITY}]),
+        vacancy(173, "Только другое резюме", "modal"),
+        vacancy(174, "Резюме сброшено при заполнении письма", "modal"),
+        vacancy(175, "Отклик с выбором по названию", "modal"),
+        vacancy(176, "Анкета без видимого резюме", "questions", questions=[{"kind": "text", "text": CITY}]),
+        vacancy(177, "Нужное резюме уже выбрано", "modal"),
+    ]])
+    mock.resume_pickers = {"171": "dropdown", "172": "inline", "173": "missing", "174": "changes",
+                           "175": "title_only", "176": "no_title"}
+    with session(mock) as root:
+        stats = Stats()
+        log_path = log_of(root)
+        code = run_responses(cfg_of(root), RunOptions(), root, stats, log_path)
+        for vid, scenario in (("171", "окно со списком вне диалога"), ("172", "анкета с одинаковыми названиями"),
+                              ("175", "совпадение по названию без ID"), ("177", "резюме уже подходит")):
+            records = by_id(mock.sent, vid)
+            check(f"резюме: {scenario}", [r.get("resumeHash") for r in records] == [RESUME_ID], records)
+        for vid, scenario in (("173", "нужного резюме нет"), ("174", "резюме сброшено перед отправкой"),
+                              ("176", "в анкете нет резюме для проверки")):
+            check(f"резюме: пропуск, если {scenario}", not by_id(mock.sent, vid), mock.sent)
+        reason = "не удалось подтвердить выбор указанного резюме"
+        check("резюме: три пропуска с объяснением", stats.skipped[reason] == 3 and reason in text_of(log_path),
+              dict(stats.skipped))
+        check("резюме: запуск без ошибок и внешних запросов", code == EXIT_OK and not stats.failed and not mock.outside,
+              (code, stats.failed, mock.outside))
+
+    mock = MockHh(pages=[[vacancy(178, "Отклик без настроенного резюме", "modal")]])
+    mock.resume_pickers = {"178": "no_title"}
+    with session(mock, search_url="https://hh.ru/search/vacancy") as root:
+        code = run_responses(cfg_of(root), RunOptions(), root, Stats(), log_of(root))
+        check("резюме: отклик без настроенной ссылки", code == EXIT_OK and len(by_id(mock.sent, "178")) == 1,
+              mock.sent)
+
+
+def part_resume_switch() -> None:
+    pages = [[vacancy(179, "Отклик с выбором резюме", "modal"),
+              vacancy(180, "Отклик с анкетой", "questions", questions=[{"kind": "text", "text": CITY}])]]
+    for enabled, guard, expected, scenario in (
+        (True, True, [RESUME_ID, RESUME_ID], "включён — выбрано нужное резюме"),
+        (False, True, [], "выключен — защита пропускает обе вакансии"),
+        (False, False, [OTHER_RESUME_ID, OTHER_RESUME_ID], "выключен без защиты — сохранён выбор hh"),
+    ):
+        mock = MockHh(pages=pages)
+        mock.resume_pickers = {"179": "dropdown", "180": "inline"}
+        with session(mock, auto_select_resume=enabled, skip_on_resume_mismatch=guard) as root:
+            stats = Stats()
+            code = run_responses(cfg_of(root), RunOptions(), root, stats, log_of(root))
+            actual = [r["resumeHash"] for r in mock.sent]
+            check(f"тумблер резюме: {scenario}", code == EXIT_OK and not mock.outside and actual == expected, actual)
+            if not enabled and guard:
+                check("тумблер резюме: оба несовпадения записаны как пропуски", sum(stats.skipped.values()) == 2,
+                      dict(stats.skipped))
+
+
 PARTS = {"responses": part_responses, "documents": part_documents, "letters": part_letters, "dry_run": part_dry_run,
          "hide": part_hide, "failures": part_failures, "chats": part_chats, "resume": part_resume, "background": part_background,
-         "market": part_market, "captcha_telegram": part_captcha_telegram, "captcha": part_captcha}
+         "market": part_market, "captcha_telegram": part_captcha_telegram, "captcha": part_captcha,
+         "resume_selection": part_resume_selection, "resume_switch": part_resume_switch}
 
 
 def main() -> int:

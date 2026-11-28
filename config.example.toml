@@ -9,6 +9,9 @@ search_url = "https://hh.ru/search/vacancy?resume=ВАШ_ID_РЕЗЮМЕ&from=re
 # Можно оставить пустой — тогда ID берётся из параметра resume= в search_url.
 resume_url = ""
 
+# Выбирать указанное резюме в форме, если hh подставил другое.
+auto_select_resume = true
+
 # Если в окне отклика hh подставил другое резюме — пропускать вакансию.
 skip_on_resume_mismatch = true
 

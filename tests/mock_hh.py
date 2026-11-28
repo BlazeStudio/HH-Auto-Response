@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 RESUME_ID = "abcdef0123456789abcdef0123456789abcdef"
+OTHER_RESUME_ID = "fedcba9876543210fedcba9876543210fedcba"
 RESUME_TITLE = "Python-разработчик"
 RESUME_TEXT = """Python-разработчик
 Опыт работы: 3 года 2 месяца
@@ -115,6 +116,63 @@ border:1px solid #888;padding:12px;z-index:5} .drop{position:fixed;right:20px;to
 #list{width:300px;height:400px;overflow:auto} #panel{flex:1;padding:8px} .msg{margin:4px 0} #messages{min-height:120px}
 #answers{display:flex;flex-direction:column;align-items:flex-start}</style>"""
 
+_RESUME_PICKER_JS = """
+function setupResume(scope, id) {
+  const current = scope.querySelector('[data-qa="resume-title"]');
+  const mode = RESUME_PICKERS[id];
+  scope.dataset.resumeHash = RESUME_ID;
+  if (!mode) return;
+  if (mode === 'no_title') {
+    current.remove();
+    return;
+  }
+  const otherTitle = 'Операционный директор';
+  const choices = [[OTHER_RESUME_ID, mode === 'inline' ? RESUME_TITLE : otherTitle]];
+  if (mode !== 'missing') choices.push([RESUME_ID, RESUME_TITLE]);
+  scope.dataset.resumeHash = OTHER_RESUME_ID;
+  current.textContent = choices[0][1];
+  const list = document.createElement('div');
+  for (const [hash, title] of choices) {
+    const row = document.createElement('label');
+    row.setAttribute('data-qa', 'cell');
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'resumeId';
+    radio.value = mode === 'title_only' ? '' : hash;
+    radio.checked = hash === OTHER_RESUME_ID;
+    const label = document.createElement('span');
+    label.setAttribute('data-qa', 'resume-title');
+    label.textContent = title;
+    row.append(radio, label);
+    list.append(row);
+    radio.onchange = () => {
+      scope.dataset.resumeHash = hash;
+      if (mode !== 'inline') {
+        current.textContent = title;
+        list.remove();
+      }
+    };
+  }
+  if (mode === 'inline') {
+    current.replaceWith(list);
+    return;
+  }
+  const picker = document.createElement('div');
+  picker.setAttribute('role', 'button');
+  current.replaceWith(picker);
+  picker.append(current);
+  picker.onclick = () => document.body.append(list);
+  scope.querySelector('[data-qa="response-popup-close"]')?.addEventListener('click', () => list.remove());
+  if (mode === 'changes') scope.addEventListener('input', (event) => {
+    if (event.target.matches('[data-qa="vacancy-response-popup-form-letter-input"]')) {
+      scope.dataset.resumeHash = OTHER_RESUME_ID;
+      current.textContent = otherTitle;
+    }
+  });
+}
+"""
+
+
 _SEARCH_JS = r"""
 const post = (body) => fetch('/mock/sent', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                             body: JSON.stringify(body)});
@@ -173,6 +231,7 @@ function modal(card, id, flow, letter) {
     <button type="button" data-qa="generate-cover-letter">Сгенерировать</button>
     <button type="button" data-qa="vacancy-response-submit-popup">Откликнуться</button>
     <button type="button" data-qa="response-popup-close">Закрыть</button>`);
+  setupResume(box, id);
   qa(box, 'response-popup-close').onclick = () => box.remove();
   qa(box, 'generate-cover-letter').onclick = () => {
     if (!NO_GENERATE) {
@@ -202,7 +261,7 @@ function modal(card, id, flow, letter) {
       }, CAPTCHA_MS);
       return;
     }
-    await post({id, flow, letter: text});
+    await post({id, flow, letter: text, resumeHash: box.dataset.resumeHash});
     box.remove();
     responded(card);
   };
@@ -349,6 +408,7 @@ class MockHh:
         self.hidden: list[str] = []  # вакансии, скрытые «глазом» в карточке («Скрыть эту вакансию»)
         self.touches: list[str] = []  # поднятые резюме
         self.touch_status = 200
+        self.resume_pickers: dict[str, str] = {}
         self.role = "applicant"
         self.expire_after_sent = 0  # после стольких откликов сессия «истекает»
         self.no_generate = False  # кнопка «Сгенерировать» не даёт письма (нет подписки)
@@ -458,8 +518,7 @@ class MockHh:
                 f'<a href="#" data-qa="vacancy-serp__vacancy_response" data-flow="{v["flow"]}">{label}</a>'
                 '<button type="button" aria-label="Скрыть" data-qa="vacancy__blacklist-show-add">◉</button></div>')
         pager = "".join(f'<a data-qa="pager-page" href="?page={i}">{i + 1}</a>' for i in range(len(self.pages)))
-        script = (f"const RESUME_TITLE = {json.dumps(RESUME_TITLE, ensure_ascii=False)};\n"
-                  f"const NO_GENERATE = {json.dumps(self.no_generate)};\n"
+        script = (f"{self._resume_picker_script()}\nconst NO_GENERATE = {json.dumps(self.no_generate)};\n"
                   f"const CAPTCHA_MS = {self.captcha_ms};\n"
                   f"const CAPTCHA_ANSWER = {json.dumps(self.captcha_answer)};\n{_SEARCH_JS}")
         expired_tail = ""
@@ -473,6 +532,11 @@ class MockHh:
                 f'<h1 data-qa="vacancies-search-header">Найдено {total} вакансий</h1>'
                 f'<template id="HH-Lux-InitialState">{html.escape(self._state(cards, total), quote=False)}</template>'
                 f'<div id="cards">{"".join(items)}</div><div>{pager}</div><script>{expired_tail}{script}</script></body>')
+
+    def _resume_picker_script(self) -> str:
+        return (f"const RESUME_TITLE = {json.dumps(RESUME_TITLE, ensure_ascii=False)};\n"
+                f"const RESUME_ID = {json.dumps(RESUME_ID)}, OTHER_RESUME_ID = {json.dumps(OTHER_RESUME_ID)};\n"
+                f"const RESUME_PICKERS = {json.dumps(self.resume_pickers)};\n{_RESUME_PICKER_JS}")
 
     def _vacancy(self, vacancy_id: str) -> str:
         """Страница вакансии: «Вы откликнулись», если отклик уже ушёл."""
@@ -498,7 +562,9 @@ class MockHh:
                                 for o in q["options"])
             blocks.append(f'<div data-qa="task-body"><div data-qa="task-question">{html.escape(q["text"])}</div>{inner}</div>')
         script = f"""
+{self._resume_picker_script()}
 const id = {json.dumps(wanted)};
+setupResume(document.body, id);
 document.querySelector('[data-qa="vacancy-response-letter-toggle"]').onclick = (e) => {{
   document.getElementById('slot').innerHTML = '<textarea data-qa="vacancy-response-popup-form-letter-input"></textarea>';
   e.target.remove();
@@ -511,10 +577,12 @@ document.querySelector('[data-qa="vacancy-response-submit-popup"]').onclick = as
   }}
   const letter = document.querySelector('[data-qa="vacancy-response-popup-form-letter-input"]');
   await fetch('/mock/sent', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
-                             body: JSON.stringify({{id, flow: 'questions', answers, letter: letter ? letter.value : ''}})}});
+                             body: JSON.stringify({{id, flow: 'questions', answers, letter: letter ? letter.value : '',
+                                                    resumeHash: document.body.dataset.resumeHash}})}});
   document.body.innerHTML = 'Отклик отправлен';
 }};"""
         return (f"<!doctype html><meta charset=utf-8><title>Вопросы</title>{_PAGE_STYLE}<body>"
+                f'<span data-qa="resume-title">{html.escape(RESUME_TITLE)}</span>'
                 f'<div data-qa="employer-asking-for-test">Работодатель просит ответить на вопросы</div>{"".join(blocks)}'
                 '<button type="button" data-qa="vacancy-response-letter-toggle">Добавить</button><div id="slot"></div>'
                 f'<button type="button" data-qa="vacancy-response-submit-popup">Откликнуться</button><script>{script}</script></body>')

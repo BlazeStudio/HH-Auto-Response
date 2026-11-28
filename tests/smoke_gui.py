@@ -113,10 +113,10 @@ def part_pages() -> None:
         check(f"страница «{key}»: подписи выделяются", True, len(shown))
     settings = app.pages["settings"]
     app.show_page("settings")
+    settings.show_tab("Прочее")
     for name in settings.tabs:
         settings.show_tab(name)
-        pump(0.3)
-        check(f"настройки: вкладка «{name}»", settings.tabs[name].winfo_ismapped())
+        check(f"настройки: вкладка «{name}»", wait(settings.tabs[name].winfo_viewable, 3))
     missing = [f"{s}.{k}" for (s, k) in settings.widgets if not hasattr(getattr(app.cfg, s) if s else app.cfg, k)]
     check("настройки: у каждого поля есть параметр", not missing, missing)
 
@@ -124,6 +124,7 @@ def part_pages() -> None:
 def part_settings_save() -> None:
     settings = app.pages["settings"]
     app.show_page("settings")
+    settings.show_tab("Поиск")
     pump(0.3)
     kind, entry = settings.widgets[("", "search_url")]
     url = "https://hh.ru/search/vacancy?resume=0123456789abcdef0123&from=resumelist"
@@ -146,6 +147,27 @@ def part_settings_save() -> None:
           (cfg.search_url, cfg.ai.documents_ready, cfg.ai.context))
     settings.load(force=True)
     check("настройки: снова в форме после загрузки", entry.get() == url)
+
+
+def part_resume_switch() -> None:
+    settings = app.pages["settings"]
+    app.show_page("settings")
+    pump(0.3)
+    settings.show_tab("Отклики")
+    key = ("", "auto_select_resume")
+    kind, switch = settings.widgets[key]
+    check("тумблер резюме: виден на вкладке «Отклики»",
+          kind == "bool" and settings.field_tab[key] == "Отклики" and wait(switch.winfo_viewable, 3),
+          (settings.current_tab, settings.tabs["Отклики"].winfo_viewable()))
+    check("тумблер резюме: включён по умолчанию", switch.get() == 1)
+    for enabled in (False, True):
+        switch.toggle()
+        settings.save()
+        cfg = load_config(HOME / "config.toml")
+        check(f"тумблер резюме: сохранено {enabled}", cfg.auto_select_resume is enabled)
+        settings.load(force=True)
+        check(f"тумблер резюме: загружено {enabled}", bool(switch.get()) is enabled)
+        check(f"тумблер резюме: защита действует при {enabled}", cfg.skip_on_resume_mismatch)
 
 
 def part_chat_id() -> None:
@@ -443,7 +465,7 @@ def control_paused_holding() -> bool:
 
 
 def main() -> int:
-    for part in (part_pages, part_settings_save, part_chat_id, part_settings_search, part_log_colors, part_shortcuts,
+    for part in (part_pages, part_settings_save, part_resume_switch, part_chat_id, part_settings_search, part_log_colors, part_shortcuts,
                  part_ai_page, part_themes_and_mini, part_tray, part_dialogs, part_runs, part_stop):
         print(f"--- {part.__name__}", flush=True)
         try:
