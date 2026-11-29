@@ -31,6 +31,7 @@ from ..web.browser import CaptchaShown, FatalError, captcha_shown, open_url, wai
 from ..ai.client import SENSITIVE, AiClient, AiError, FormAnswer, FormQuestion
 from ..core.config import Config
 from ..core.logger import log
+from .resumes import Choice, MyResume, ResumePicker, saved_list, save_list, short
 from .search import Vacancy, fetch_vacancy_text, wait_all_cards
 
 LIMIT_TEXT = re.compile(r"не более \d+ откликов|лимит откликов|исчерпали лимит", re.I)
@@ -53,6 +54,42 @@ LETTER_SETTLE_SECONDS = 2.5  # текст письма не меняется с�
 NO_BUTTON = "в карточке нет кнопки «Откликнуться» (уже откликались?)"
 MOVED = "hh пересортировал выдачу, вакансия ушла на другую страницу — вернусь к ней в следующий раз"
 CAPTCHA_ATTEMPTS = 3  # капча на одной вакансии — повторяем отклик после неё, но не бесконечно
+HIDDEN_RESUME = "hh требует сделать резюме видимым всем работодателям"
+NO_RESUME_LIST = "в окне нет выпадающего списка резюме"
+RESUME_CHANGED = "перед «Откликнуться» в окне оказалось другое резюме"  # hh сбросил выбор (#31)
+# название резюме внутри списка «Резюме для отклика» (пункт выпадающего списка или карточка с переключателем),
+# а не выбранное резюме в самом окне
+_IN_RESUME_LIST = ("xpath=ancestor::*[@data-magritte-select-option or @role='option'"
+                   " or (self::label and descendant::input[@type='radio'])]")
+RESUME_LIST_WAIT = 6  # с: столько ждём список «Резюме для отклика» после щелчка по резюме
+
+# «Резюме для отклика» на экране: {id, title, checked} по пунктам выпадающего списка (data-magritte-select-option,
+# aria-selected) и по переключателям шторки (value — ID резюме: 16+ шестнадцатеричных знаков). Только видимые:
+# в странице бывают скрытые копии списка. Название — resume-title вверх от переключателя
+_RESUME_LIST_JS = """
+(s) => {
+  const shown = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0
+    && getComputedStyle(el).visibility !== 'hidden'; };
+  const titleIn = (box) => { const t = box && box.querySelector(s.title);
+    return t ? t.innerText.replace(/\\s+/g, ' ').trim() : ''; };
+  const found = new Map();
+  for (const option of document.querySelectorAll(s.option)) {
+    const id = option.getAttribute('data-magritte-select-option') || '';
+    if (!id || found.has(id) || !shown(option)) continue;
+    found.set(id, {id, title: titleIn(option),
+      checked: option.getAttribute('aria-selected') === 'true' || !!option.querySelector('input:checked')});
+  }
+  for (const input of document.querySelectorAll('input[type="radio"]')) {
+    const id = input.value || '';
+    if (!/^[0-9a-f]{16,}$/i.test(id) || found.has(id)) continue;
+    let box = input.parentElement;
+    while (box && !box.querySelector(s.title)) box = box.parentElement;
+    if (!box || !shown(box)) continue;
+    found.set(id, {id, title: titleIn(box), checked: !!input.checked});
+  }
+  return [...found.values()];
+}
+"""
 
 
 # Вопросы анкеты на странице отклика: текст, тип ответа и подписи вариантов
@@ -105,7 +142,8 @@ GENERATE_GIVE_UP = 2  # столько раз подряд «Сгенериро�
 
 class Responder:
     def __init__(self, page: Page, cfg: Config, snapshots_dir: Path, resume_title: str | None,
-                 ai: AiClient | None = None, resume_text: str = ""):
+                 ai: AiClient | None = None, resume_text: str = "", picker: ResumePicker | None = None,
+                 root: Path | None = None):
         self.page = page
         self.cfg = cfg
         self.snapshots_dir = snapshots_dir
@@ -113,19 +151,35 @@ class Responder:
         self.ai = ai  # нейросеть: письма ([letter] mode = ai) и, если [ai] enabled, анкеты работодателей
         self.form_ai = ai if cfg.ai.enabled else None
         self.resume_text = resume_text
+        self.picker = picker  # несколько резюме ([resumes]): тексты и названия всех ваших резюме
+        self.root = root  # папка данных: список резюме из окна hh — в data/resumes.json
+        # без подбора — резюме из «Ссылки на резюме» или resume= в ссылке поиска: его и выбираем в окне отклика
+        self.expected = (MyResume(cfg.resume_id or "", resume_title or "")
+                         if picker is None and (cfg.resume_id or resume_title) else None)
+        self.hh_resumes: list[MyResume] = []  # резюме из выпадающего списка «Резюме для отклика»
+        self._list_seen: list | None = None  # тот же список в журнал подробно не пишем
+        self._no_list = False  # резюме в окне — простая надпись, и списка по щелчку не было: дальше не щёлкаем
+        self.choice: Choice | None = None  # резюме, подобранное под текущую вакансию
+        self.used = None  # MyResume, с которым откликнулись на самом деле (hh мог не дать выбрать)
+        self.resume_unchecked = False  # hh откликнулся сразу, без окна: какое резюме ушло, не проверить
+        self.confirmed: MyResume | None = None  # резюме, которое в окне выбрано и сверено, — проверим перед отправкой
         self._search_url = ""
         self.captchas = 0  # сколько раз за запуск hh просил капчу
         self.generate_failures = 0  # сколько раз подряд «Сгенерировать» hh не дал письма
         self.letter_kind = "none"  # какое письмо ушло с последним откликом: hh, ai, template, fallback, none
         self.clicked = False  # на последней вакансии нажимали «Откликнуться» (а не ушли, ничего не тронув)
 
-    def apply(self, vac: Vacancy) -> Result:
+    def apply(self, vac: Vacancy, choice: Choice | None = None) -> Result:
         """Откликается на вакансию; непредвиденные исключения превращает в Result(FAILED).
+        choice — резюме, подобранное под вакансию ([resumes]): его выбираем в окне отклика, по нему письмо и анкета.
 
         Капча вместо отклика — не ошибка: ждём, пока человек её решит, и повторяем ту же вакансию."""
         after_captcha = False
         self.letter_kind = "none"
         self.clicked = False
+        self.choice = choice
+        self.used = choice.resume if choice else None
+        self.resume_unchecked = False
         for _ in range(CAPTCHA_ATTEMPTS):
             try:
                 result = self._apply(vac)
@@ -224,6 +278,9 @@ class Responder:
     def _apply(self, vac: Vacancy) -> Result:
         if captcha_shown(self.page):  # капча уже на экране — сначала её решает человек
             raise CaptchaShown()
+        self.used = self.choice.resume if self.choice else None  # повтор после капчи — выбираем заново
+        self.resume_unchecked = False
+        self.confirmed = None
         self._close_dialogs()  # хвосты от предыдущей вакансии
         card = self._card(vac.id)
         if card.count() == 0:  # выдачу только что открыли заново — hh догружает карточки не сразу
@@ -386,10 +443,11 @@ class Responder:
             return self._skip_questions("вопросы работодателя при отклике ([questions] skip_all)", questions=questions)
         if self.cfg.questions.skip_tests and self._is_test():
             return self._skip_questions("тест: вопросы с вариантами ответа ([questions] skip_tests)", questions=questions)
+        problem = self._select_resume(self.page, vac)  # на странице вопросов — тот же выбор «Резюме для отклика»
+        if problem:
+            return self._skip_questions(problem[0], remember=problem[1])
         if self._visible(self.page.locator(S.HIDDEN_RESUME_WARNING)):
-            return self._skip_questions("hh требует сделать резюме видимым всем работодателям")
-        if not self._resume_matches(self.page):
-            return self._skip_questions("на странице вопросов выбрано другое резюме", remember=False)
+            return self._skip_questions(HIDDEN_RESUME)
 
         if self.form_ai is not None:
             filled = self._fill_form_with_ai(vac, questions)
@@ -433,10 +491,10 @@ class Responder:
         sensitive = next((SENSITIVE.search(q.text) for q in form if SENSITIVE.search(q.text)), None)
         if sensitive:
             return self._skip_questions(f"в анкете «{sensitive.group(0)}» — такие вопросы решаете вы", questions=questions)
-        log.info(f"  … ИИ заполняет анкету ({len(form)} вопр.)")
+        log.info(f"  … ИИ заполняет анкету ({len(form)} вопр.)" + self._by_resume())
         started = time.monotonic()
         try:
-            fill = self.ai.fill_form(self.resume_text, self.cfg.ai.context, f"«{vac.title}» — {vac.company}", form)
+            fill = self.ai.fill_form(self._resume_text(), self.cfg.ai.context, f"«{vac.title}» — {vac.company}", form)
         except AiError as e:
             return self._skip_questions(f"ИИ не смог заполнить анкету: {e}", remember=False, questions=questions)
         if not fill.can_answer:
@@ -499,8 +557,11 @@ class Responder:
 
         submit = self.page.locator(S.MODAL_SUBMIT).filter(visible=True).first
         label = "«Откликнуться» (ответ + письмо)" if letter else "«Откликнуться» (ответ)"
-        error = self._submit(self.page, submit, label, questions_page=True)
+        error = self._submit(self.page, submit, label, questions_page=True, check_resume=True)
         if error:
+            if error == RESUME_CHANGED:
+                self._snapshot_once(vac.id, "resume-changed")
+                return self._skip_questions(error, remember=False)
             if LIMIT_TEXT.search(error):
                 return Result(Status.LIMIT, "hh сообщил о лимите откликов")
             self._snapshot(vac.id, "questions-submit")
@@ -579,12 +640,13 @@ class Responder:
         if not self.on_search_page() or self._questions_shown():
             return self._handle_questions(vac)
         dialog = self._response_dialog()
+        problem = self._select_resume(dialog, vac)  # hh подставил не то резюме — выбрать нужное из списка
+        if problem:
+            self._close_dialogs()
+            return Result(Status.SKIPPED, problem[0], remember=problem[1])
         if self._visible(dialog.locator(S.HIDDEN_RESUME_WARNING)):
             self._close_dialogs()
-            return Result(Status.SKIPPED, "hh требует сделать резюме видимым всем работодателям", remember=True)
-        if not self._resume_matches(dialog):
-            self._close_dialogs()
-            return Result(Status.SKIPPED, "в окне отклика выбрано другое резюме")
+            return Result(Status.SKIPPED, HIDDEN_RESUME, remember=True)
 
         letter = False
         no_letters = self.cfg.letter.mode == "none"
@@ -609,8 +671,12 @@ class Responder:
             self._close_dialogs()
             return Result(Status.SKIPPED, "работодатель требует сопроводительное письмо, а письма отключены",
                           remember=True)
-        error = self._submit(dialog, submit, "«Откликнуться» в окне")
+        error = self._submit(dialog, submit, "«Откликнуться» в окне", check_resume=True)
         if error:
+            if error == RESUME_CHANGED:
+                self._snapshot_once(vac.id, "resume-changed")
+                self._close_dialogs()
+                return Result(Status.SKIPPED, error)
             if LIMIT_TEXT.search(error) or self._limit_reached():
                 self._close_dialogs()
                 return Result(Status.LIMIT, "hh сообщил о лимите откликов")
@@ -708,6 +774,10 @@ class Responder:
             self._snapshot(vacancy_id, tag)
 
     def _handle_quick(self, vac: Vacancy, card: Locator) -> Result:
+        if self.choice is not None:
+            self.resume_unchecked = True
+            log.warning("  ! hh отправил отклик сразу, без окна — выбрать резюме было негде, ушло то, что hh подставил "
+                        f"сам; письмо — по резюме «{short(self.choice.resume.title)}»")
         if self.cfg.letter.mode == "none":
             log.success("  ✓ ОТКЛИК ОТПРАВЛЕН сразу (письма отключены — не прикладываю)")
             self._log_card_state(card)
@@ -797,7 +867,8 @@ class Responder:
             log.info("  генерация hh в этом запуске не работает — письмо без неё")
         elif generate.count():
             self._pause()
-            log.info("  → нажимаю «Сгенерировать» и жду текст письма…")
+            log.info("  → нажимаю «Сгенерировать» и жду текст письма…"
+                     + (" (hh пишет его по выбранному резюме)" if self.choice is not None else ""))
             generate.click()
             text = self._wait_generated(textarea, before)
             if text:
@@ -831,10 +902,10 @@ class Responder:
             log.warning("  ! нейросеть для писем не настроена («Настройки» → «ИИ-ответы в чатах»)")
             return False
         description = fetch_vacancy_text(self.page, vac) or vac.snippet
-        log.info(f"  … ИИ пишет письмо (описание вакансии: {len(description)} симв.)")
+        log.info(f"  … ИИ пишет письмо{self._by_resume()} (описание вакансии: {len(description)} симв.)")
         started = time.monotonic()
         try:
-            text = self.ai.write_letter(self.resume_text, self.cfg.ai.context, vac.title, vac.company, description,
+            text = self.ai.write_letter(self._resume_text(), self.cfg.ai.context, vac.title, vac.company, description,
                                         self.cfg.letter.ai_max_chars, self.cfg.letter.experience_first,
                                         self.cfg.letter.ai_prompt)
         except AiError as e:
@@ -915,15 +986,21 @@ class Responder:
         label: str,
         questions_page: bool = False,
         until_hidden: bool = False,
+        check_resume: bool = False,
     ) -> str | None:
         """Жмёт кнопку отправки и ждёт, пока форма закроется. Возвращает текст ошибки или None.
 
         questions_page — жмём на странице вопросов: успех, когда она исчезла (или только кнопка,
-        если until_hidden — например, «Сохранить» в окне письма).
+        если until_hidden — например, «Сохранить» в окне письма). check_resume — «Откликнуться»: прямо перед
+        нажатием сверить, что в окне всё ещё выбранное резюме (RESUME_CHANGED — нет).
         """
         if not self._wait_enabled(button, 10):
+            if check_resume and self._resume_changed(scope):
+                return RESUME_CHANGED
             return f"кнопка {label} неактивна"
         self._pause()
+        if check_resume and self._resume_changed(scope):
+            return RESUME_CHANGED
         log.info(f"  → нажимаю {label}")
         button.click()
         deadline = time.monotonic() + 20
@@ -964,17 +1041,292 @@ class Responder:
             control.sleep(0.3)
         return False
 
-    def _resume_matches(self, dialog: Locator | Page) -> bool:
-        title_el = dialog.locator(S.MODAL_RESUME_TITLE)
-        if not title_el.count():
-            log.debug("  название резюме в окне отклика не найдено")
+    # --- резюме в окне отклика ---
+
+    def _resume_text(self) -> str:
+        """Текст резюме, по которому нейросеть пишет письмо и отвечает на анкету: того, с которым откликаемся."""
+        if self.picker is None or self.choice is None:
+            return self.resume_text
+        return self.picker.text_for(self.used) or self.resume_text
+
+    def _by_resume(self) -> str:
+        return f" по резюме «{short(self.used.title)}»" if self.choice is not None and self.used is not None else ""
+
+    def resume_used(self) -> str | None:
+        """С каким резюме ушёл отклик — для таблицы откликов. None — подбор резюме выключен."""
+        if self.choice is None:
+            return None
+        return self.used.title if self.used is not None else "то, что подставил hh (выбрать не удалось)"
+
+    def _target(self) -> MyResume | None:
+        """Какое резюме должно быть в окне отклика: подобранное под вакансию ([resumes]), а без подбора — из «Ссылки
+        на резюме» или resume= в ссылке поиска. None — не знаем какое (тогда не проверяем)."""
+        if self.choice is not None:
+            return self.choice.resume
+        return self.expected
+
+    def _select_resume(self, scope: Locator | Page, vac: Vacancy) -> tuple[str, bool] | None:
+        """Резюме в окне отклика (или на странице вопросов). hh подставляет своё — часто не то, по которому открыт
+        поиск или которое подобрано под вакансию. Тогда открываем выпадающий список «Резюме для отклика», читаем,
+        какие резюме в нём есть, и отмечаем нужное. Списка нет (резюме одно) — откликаемся с тем, что есть.
+        None — дальше отклик; иначе (причина пропуска, запомнить ли пропуск)."""
+        target = self._target()
+        listed = self._resume_list()
+        shown = self._shown_resume(scope) or next((item["title"] for item in listed if item["checked"]), None)
+        if shown is None and not listed:
+            log.info("  выбора резюме в окне нет — hh откликается резюме, которое подставил сам")
+            return None
+        log.info(f"  резюме в отклике: «{shown or '?'}»")
+        if target is None:
+            return None
+        if shown is not None and self._is_target(shown, target):
+            if self.choice is not None:
+                log.info("  ✓ это и есть подобранное резюме — оставляю")
+            self.confirmed = target
+            return None
+        if not self.cfg.auto_select_resume:  # выбор выключен (#31): резюме в окне не трогаем
+            log.info(f"  в окне не то резюме (нужно «{short(target.title or target.id)}»), а выбирать его в окне "
+                     "выключено (auto_select_resume = false)")
+            if self.cfg.skip_on_resume_mismatch:
+                return "в окне отклика другое резюме, а выбор резюме выключен (auto_select_resume)", False
+            if self.picker is not None:
+                self.used = self.picker.by_title(shown) if shown else None
+            log.info("  откликаюсь с тем резюме, что выбрано в окне (skip_on_resume_mismatch = false)"
+                     + (f": «{short(self.used.title)}» — письмо по нему" if self.used is not None else ""))
+            return None
+        what = "подобранное под вакансию" if self.choice is not None else "из ссылки на резюме / ссылки поиска"
+        log.info(f"  → в окне не то резюме — выбираю {what}: «{short(target.title or target.id)}»")
+        error = self._pick_resume(scope, target)
+        if error == NO_RESUME_LIST:
+            log.info("  выпадающего списка резюме в окне нет (резюме одно?) — откликаюсь с тем, что есть")
+            if self.picker is not None:
+                self.used = self.picker.by_title(shown) if shown else None
+            return None
+        if error == HIDDEN_RESUME:
+            log.warning(f"  ! резюме «{short(target.title)}» скрыто: {HIDDEN_RESUME}")
+            return f"{HIDDEN_RESUME} (резюме «{short(target.title)}»)", True
+        now = self._shown_resume(scope)
+        if error is None and (now is None or self._is_target(now, target)):
+            log.success(f"  ✓ резюме выбрано: «{short(target.title)}»")
+            self.confirmed = target
+            return None
+        error = error or f"в окне осталось «{short(now or '?')}»"
+        log.warning(f"  ! не удалось выбрать резюме «{short(target.title or target.id)}»: {error}")
+        self._snapshot_once(vac.id, "resume-select")
+        if self.cfg.skip_on_resume_mismatch:
+            return f"не удалось выбрать резюме «{short(target.title or target.id)}» ({error})", False
+        if self.picker is not None:
+            self.used = self.picker.by_title(now) if now else None
+        log.info("  откликаюсь с тем резюме, что выбрано в окне (skip_on_resume_mismatch = false)"
+                 + (f": «{short(self.used.title)}» — письмо по нему" if self.used is not None else ""))
+        return None
+
+    def _resume_changed(self, scope: Locator | Page) -> bool:
+        """Перед «Откликнуться»: в окне уже не то резюме, которое выбрали и сверили (hh мог сбросить выбор, пока
+        писалось письмо). Проверяем, только если пропускать несовпадение включено (skip_on_resume_mismatch) и в окне
+        видно название; иначе отклик уходит как есть."""
+        target = self.confirmed
+        if target is None or not self.cfg.skip_on_resume_mismatch:
+            return False
+        shown = self._shown_resume(scope)
+        if shown is None or self._is_target(shown, target):
+            return False
+        log.warning(f"  ! перед «Откликнуться» в окне другое резюме: «{short(shown)}» вместо «{short(target.title)}» "
+                    "— hh сбросил выбор; вакансию пропускаю до следующего запуска")
+        return True
+
+    def _is_target(self, title: str, target: MyResume) -> bool:
+        """В окне — нужное резюме. Если названия вложены друг в друга («Python-разработчик» и «Senior
+        Python-разработчик»), нужно точное совпадение, иначе хватает вхождения (hh мог обрезать название)."""
+        if not target.title or not _same_title(title, target.title):
+            return False
+        others = (self.picker.mine if self.picker is not None else []) + self.hh_resumes
+        if not any(r.id != target.id and _same_title(title, r.title) for r in others):
             return True
-        title = " ".join(title_el.first.inner_text().split())
-        log.info(f"  резюме в отклике: «{title}»")
-        if not self.resume_title or _same_title(title, self.resume_title):
-            return True
-        log.warning(f"  ! в окне выбрано другое резюме (ожидалось «{self.resume_title}»)")
-        return not self.cfg.skip_on_resume_mismatch
+        return " ".join(title.lower().split()) == " ".join(target.title.lower().split())
+
+    def _pick_resume(self, scope: Locator | Page, target: MyResume) -> str | None:
+        """Выпадающий список «Резюме для отклика»: открыть, прочитать, отметить target, закрыть. None — отмечено;
+        NO_RESUME_LIST — списка в окне нет; HIDDEN_RESUME — hh требует сделать это резюме видимым; иначе — что
+        пошло не так."""
+        if not self._resume_list_shown():
+            found = self._resume_cell(scope)
+            if found is None:
+                return NO_RESUME_LIST
+            cell, button = found
+            if not button and self._no_list:
+                return NO_RESUME_LIST
+            self._pause()
+            try:
+                cell.click()
+            except PlaywrightError as e:
+                log.debug(f"  щелчок по резюме в окне: {(str(e).splitlines() or [''])[0][:120]}")
+            # у карточки-кнопки список есть — ждём его; у простой надписи (резюме одно) — недолго, на всякий случай
+            deadline = time.monotonic() + (RESUME_LIST_WAIT if button else 3)
+            while not self._resume_list_shown():
+                if captcha_shown(self.page):  # hh попросил капчу вместо списка — решит человек, вакансия заново
+                    raise CaptchaShown()
+                if time.monotonic() > deadline:
+                    self._no_list = not button
+                    return "список «Резюме для отклика» не открылся" if button else NO_RESUME_LIST
+                control.sleep(0.3)
+        listed = self._resume_list()
+        self._remember_list(listed)
+        index = next((i for i, item in enumerate(listed) if target.id and item["id"] == target.id), None)
+        if index is None:  # ID в списке нет — по названию, если оно однозначно
+            same = [i for i, item in enumerate(listed) if target.title and _same_title(item["title"], target.title)]
+            index = same[0] if len(same) == 1 else None
+        if index is None:
+            self._close_resume_list(scope)
+            return "его нет в выпадающем списке hh (скрыто или удалено?)"
+        item = listed[index]
+        if item["title"] and item["title"] != target.title:
+            if target.title:
+                log.debug(f"  в списке hh резюме называется «{item['title']}»")
+            target.title = item["title"]  # название из списка hh — точное: по нему сверяем окно и пишем журнал
+        if item["checked"]:
+            log.info("  в списке оно уже отмечено")
+            self.confirmed = target
+            self._close_resume_list(scope)
+            return None
+        option = self._option(item["id"])
+        if option is None:
+            self._close_resume_list(scope)
+            return "в списке не нашлось, что нажать у этого резюме"
+        self._pause()
+        try:
+            option.click()
+        except PlaywrightError as e:
+            log.debug(f"  щелчок по резюме в списке: {(str(e).splitlines() or [''])[0][:120]}")
+        deadline = time.monotonic() + 4
+        checked = False
+        while time.monotonic() < deadline:
+            if captcha_shown(self.page):
+                raise CaptchaShown()
+            if self._visible(self.page.locator(S.HIDDEN_RESUME_WARNING)):
+                return HIDDEN_RESUME
+            now = self._resume_list()
+            if not now:
+                return None  # список закрылся сам — hh принял выбор (проверим по окну)
+            if any(entry["id"] == item["id"] and entry["checked"] for entry in now):
+                checked = True
+                control.sleep(0.8)  # список обычно закрывается сам — даём ему время
+                break
+            control.sleep(0.3)
+        if not checked and self._resume_list():
+            radio = self.page.locator(f'input[type="radio"][value="{item["id"]}"]')
+            try:
+                (radio.filter(visible=True).first if radio.filter(visible=True).count() else radio.first).check(
+                    force=True, timeout=3_000)  # щелчок пришёлся мимо — отметить сам переключатель
+            except PlaywrightError:
+                pass
+            now = self._resume_list()
+            if now and not any(entry["id"] == item["id"] and entry["checked"] for entry in now):
+                return "резюме в списке не отметилось"
+        if self._visible(self.page.locator(S.HIDDEN_RESUME_WARNING)):
+            return HIDDEN_RESUME
+        self._close_resume_list(scope)
+        return None
+
+    def _option(self, resume_id: str) -> Locator | None:
+        """Что нажать, чтобы выбрать резюме в открытом списке: пункт выпадающего списка или название в карточке
+        шторки. Только видимое — в странице бывают скрытые копии списка."""
+        title_of_radio = ("xpath=ancestor::*[descendant::*[@data-qa='resume-title']][1]"
+                          "/descendant::*[@data-qa='resume-title'][1]")
+        for candidate in (self.page.locator(f'{S.RESUME_OPTION}[data-magritte-select-option="{resume_id}"]'),
+                          self.page.locator(f'input[type="radio"][value="{resume_id}"]').locator(title_of_radio)):
+            visible = candidate.filter(visible=True)
+            if visible.count():
+                return visible.first
+        return None
+
+    def _remember_list(self, listed: list[dict]) -> None:
+        """Что в выпадающем списке hh: в журнал (новый список — подробно, тот же — коротко), в data/resumes.json
+        (для «Подставить мои резюме с hh») и названия — подбору резюме: в списке hh они точные."""
+        found = [MyResume(item["id"], item["title"]) for item in listed if item["id"]]
+        line = "; ".join(f"«{short(item['title'], 50)}»{' (отмечено)' if item['checked'] else ''}" for item in listed)
+        key = [(r.id, r.title) for r in found]
+        if key == self._list_seen:
+            log.debug(f"  в выпадающем списке hh: {line}")
+            return
+        self._list_seen = key
+        log.info(f"  в выпадающем списке hh резюме: {len(listed)} — {line}")
+        if not found:
+            return
+        self.hh_resumes = found
+        if self.picker is not None:
+            for resume in found:
+                mine = self.picker.by_id(resume.id)
+                if mine is not None and resume.title and mine.title != resume.title:
+                    mine.title = resume.title
+        if self.root is not None:
+            ids = {r.id for r in found}
+            save_list(self.root, found + [r for r in saved_list(self.root) if r.id not in ids])
+
+    def _resume_list(self) -> list[dict]:
+        """Резюме в открытом списке «Резюме для отклика» (выпадающий список или шторка): {id, title, checked}."""
+        try:
+            return self.page.evaluate(_RESUME_LIST_JS, {"option": S.RESUME_OPTION, "title": S.MODAL_RESUME_TITLE})
+        except PlaywrightError:
+            return []
+
+    def _resume_list_shown(self) -> bool:
+        """Список резюме на экране: видно хотя бы одно резюме в нём."""
+        return bool(self._resume_list())
+
+    def _shown_resume(self, scope: Locator | Page) -> str | None:
+        """Название резюме, выбранного в окне отклика, — не из списка «Резюме для отклика»."""
+        titles = scope.locator(S.MODAL_RESUME_TITLE)
+        try:
+            for i in range(min(titles.count(), 12)):
+                title = titles.nth(i)
+                if title.locator(_IN_RESUME_LIST).count():
+                    continue
+                text = " ".join(title.inner_text().split()) if title.is_visible() else ""
+                if text:
+                    return text
+        except PlaywrightError:
+            pass
+        return None
+
+    def _resume_cell(self, scope: Locator | Page) -> tuple[Locator, bool] | None:
+        """Карточка выбранного резюме в окне — по щелчку hh открывает выпадающий список резюме. (что нажимать,
+        кнопка ли это: у карточки-кнопки список точно есть, у простой надписи — скорее всего, резюме одно)."""
+        titles = scope.locator(S.MODAL_RESUME_TITLE)
+        for i in range(min(titles.count(), 12)):
+            title = titles.nth(i)
+            if title.locator(_IN_RESUME_LIST).count():
+                continue
+            if not self._visible(title):
+                continue
+            button = title.locator("xpath=ancestor::*[@role='button'][1]")
+            return (button.first, True) if button.count() else (title, False)
+        return None
+
+    def _close_resume_list(self, scope: Locator | Page) -> None:
+        """Список не закрылся сам: у шторки — крестик, выпадающий список — повторный щелчок по резюме в окне
+        (как у человека), иначе Escape. Крестик ищем только в отдельном слое без «Откликнуться»: иначе он закрыл
+        бы само окно отклика."""
+        if not self._resume_list():
+            return
+        layer = (self.page.locator(S.DIALOG)
+                 .filter(has=self.page.locator(f"{S.RESUME_OPTION}, {S.RESUME_RADIO}"))
+                 .filter(has_not=self.page.locator(S.MODAL_SUBMIT)).filter(visible=True))
+        close = (layer.last.locator(S.MODAL_CLOSE).or_(layer.last.get_by_role("button", name=CLOSE_BUTTON_TEXT))
+                 .filter(visible=True)) if layer.count() else None
+        log.debug("  закрываю список «Резюме для отклика»")
+        try:
+            if close is not None and close.count():
+                close.first.click()
+            elif (cell := self._resume_cell(scope)) is not None and cell[1]:
+                cell[0].click()
+            else:
+                self.page.keyboard.press("Escape")
+        except PlaywrightError:
+            pass
+        deadline = time.monotonic() + 3
+        while self._resume_list() and time.monotonic() < deadline:
+            control.sleep(0.3)
 
     def _response_dialog(self) -> Locator | Page:
         dialog = self.page.locator('[role="dialog"]').filter(has=self.page.locator(S.MODAL_SUBMIT))
