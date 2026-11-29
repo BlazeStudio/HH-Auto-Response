@@ -662,10 +662,64 @@ def part_resume_switch() -> None:
         check("одно резюме: в журнале — списка нет", "выпадающего списка резюме в окне нет" in text_of(log_path))
 
 
+def part_resume_guards() -> None:
+    """Из #31: выбор резюме можно выключить (тогда решает skip_on_resume_mismatch), прямо перед «Откликнуться»
+    резюме сверяется ещё раз (hh сбрасывал выбор, пока писалось письмо), капча вместо списка резюме — обычная капча:
+    человек решает, вакансия заново."""
+    import hh_auto.app as app
+    from dataclasses import replace
+    from hh_auto.web import browser
+
+    url = f"https://hh.ru/search/vacancy?resume={PY_CV.id}&from=resumelist"
+    for skip, vid, expected, what in ((True, "331", None, "пропуск"), (False, "332", AI_CV.id, "отклик с резюме hh")):
+        mock = MockHh(pages=[[vacancy(int(vid), "Backend-разработчик", "modal")]], resumes=[AI_CV, PY_CV])
+        with session(mock, search_url=url, auto_select_resume=False, skip_on_resume_mismatch=skip) as root:
+            log_path = log_of(root)
+            stats = Stats()
+            run_responses(cfg_of(root), RunOptions(), root, stats, log_path)
+            sent = by_id(mock.sent, vid)
+            check(f"выбор резюме выключен: {what}", [r.get("resume") for r in sent] == ([expected] if expected else []),
+                  sent)
+            check(f"выбор резюме выключен: в журнале ({what})", "выбирать его в окне выключено" in text_of(log_path))
+
+    mock = MockHh(pages=[[vacancy(333, "Резюме сбросится с письмом", "modal"),
+                          vacancy(334, "Капча вместо списка резюме", "modal")]], resumes=[AI_CV, PY_CV])
+    mock.resume_reverts = {"333"}
+    mock.captcha_on_resume = {"334"}
+    mock.captcha_ms = 1500
+    breather, browser.BREATHER = browser.BREATHER, (0, 0)
+    with session(mock, search_url=url, limits__captcha_rest=0.01) as root:
+        mocked = app.launch
+
+        def launch(pw, cfg):  # браузер без окна, но капчу «решает человек» (окно для неё не нужно)
+            context = mocked(pw, cfg)
+            browser._cfg = replace(cfg, browser=replace(cfg.browser, headless=False))
+            return context
+
+        app.launch = launch
+        try:
+            log_path = log_of(root)
+            stats = Stats()
+            code = run_responses(cfg_of(root), RunOptions(), root, stats, log_path)
+        finally:
+            app.launch, browser.BREATHER = mocked, breather
+            browser._captchas.clear()  # «после капчи паузы длиннее» — не для следующих частей
+        log = text_of(log_path)
+        check("перед отправкой: запуск без ошибки", code == EXIT_OK and not stats.failed, f"код {code}, {stats.failed}")
+        check("перед отправкой: hh сбросил резюме — не отправлено", not by_id(mock.sent, "333"), by_id(mock.sent, "333"))
+        check("перед отправкой: причина в итогах", stats.skipped.get("перед «Откликнуться» в окне оказалось другое резюме")
+              == 1, dict(stats.skipped))
+        check("перед отправкой: в журнале", "hh сбросил выбор" in log)
+        captcha = by_id(mock.sent, "334")
+        check("капча при выборе резюме: отклик после капчи с нужным резюме",
+              [r.get("resume") for r in captcha] == [PY_CV.id], captcha)
+        check("капча при выборе резюме: в журнале", "hh.ru показал капчу" in log and "повторяю отклик" in log)
+
+
 PARTS = {"responses": part_responses, "documents": part_documents, "letters": part_letters, "dry_run": part_dry_run,
          "hide": part_hide, "failures": part_failures, "chats": part_chats, "resume": part_resume, "background": part_background,
          "market": part_market, "captcha_telegram": part_captcha_telegram, "captcha": part_captcha,
-         "resumes": part_resumes, "resume_switch": part_resume_switch}
+         "resumes": part_resumes, "resume_switch": part_resume_switch, "resume_guards": part_resume_guards}
 
 
 def main() -> int:

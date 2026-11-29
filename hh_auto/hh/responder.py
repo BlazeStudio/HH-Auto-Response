@@ -56,6 +56,7 @@ MOVED = "hh пересортировал выдачу, вакансия ушла
 CAPTCHA_ATTEMPTS = 3  # капча на одной вакансии — повторяем отклик после неё, но не бесконечно
 HIDDEN_RESUME = "hh требует сделать резюме видимым всем работодателям"
 NO_RESUME_LIST = "в окне нет выпадающего списка резюме"
+RESUME_CHANGED = "перед «Откликнуться» в окне оказалось другое резюме"  # hh сбросил выбор (#31)
 # название резюме внутри списка «Резюме для отклика» (пункт выпадающего списка или карточка с переключателем),
 # а не выбранное резюме в самом окне
 _IN_RESUME_LIST = ("xpath=ancestor::*[@data-magritte-select-option or @role='option'"
@@ -161,6 +162,7 @@ class Responder:
         self.choice: Choice | None = None  # резюме, подобранное под текущую вакансию
         self.used = None  # MyResume, с которым откликнулись на самом деле (hh мог не дать выбрать)
         self.resume_unchecked = False  # hh откликнулся сразу, без окна: какое резюме ушло, не проверить
+        self.confirmed: MyResume | None = None  # резюме, которое в окне выбрано и сверено, — проверим перед отправкой
         self._search_url = ""
         self.captchas = 0  # сколько раз за запуск hh просил капчу
         self.generate_failures = 0  # сколько раз подряд «Сгенерировать» hh не дал письма
@@ -278,6 +280,7 @@ class Responder:
             raise CaptchaShown()
         self.used = self.choice.resume if self.choice else None  # повтор после капчи — выбираем заново
         self.resume_unchecked = False
+        self.confirmed = None
         self._close_dialogs()  # хвосты от предыдущей вакансии
         card = self._card(vac.id)
         if card.count() == 0:  # выдачу только что открыли заново — hh догружает карточки не сразу
@@ -554,8 +557,11 @@ class Responder:
 
         submit = self.page.locator(S.MODAL_SUBMIT).filter(visible=True).first
         label = "«Откликнуться» (ответ + письмо)" if letter else "«Откликнуться» (ответ)"
-        error = self._submit(self.page, submit, label, questions_page=True)
+        error = self._submit(self.page, submit, label, questions_page=True, check_resume=True)
         if error:
+            if error == RESUME_CHANGED:
+                self._snapshot_once(vac.id, "resume-changed")
+                return self._skip_questions(error, remember=False)
             if LIMIT_TEXT.search(error):
                 return Result(Status.LIMIT, "hh сообщил о лимите откликов")
             self._snapshot(vac.id, "questions-submit")
@@ -665,8 +671,12 @@ class Responder:
             self._close_dialogs()
             return Result(Status.SKIPPED, "работодатель требует сопроводительное письмо, а письма отключены",
                           remember=True)
-        error = self._submit(dialog, submit, "«Откликнуться» в окне")
+        error = self._submit(dialog, submit, "«Откликнуться» в окне", check_resume=True)
         if error:
+            if error == RESUME_CHANGED:
+                self._snapshot_once(vac.id, "resume-changed")
+                self._close_dialogs()
+                return Result(Status.SKIPPED, error)
             if LIMIT_TEXT.search(error) or self._limit_reached():
                 self._close_dialogs()
                 return Result(Status.LIMIT, "hh сообщил о лимите откликов")
@@ -976,15 +986,21 @@ class Responder:
         label: str,
         questions_page: bool = False,
         until_hidden: bool = False,
+        check_resume: bool = False,
     ) -> str | None:
         """Жмёт кнопку отправки и ждёт, пока форма закроется. Возвращает текст ошибки или None.
 
         questions_page — жмём на странице вопросов: успех, когда она исчезла (или только кнопка,
-        если until_hidden — например, «Сохранить» в окне письма).
+        если until_hidden — например, «Сохранить» в окне письма). check_resume — «Откликнуться»: прямо перед
+        нажатием сверить, что в окне всё ещё выбранное резюме (RESUME_CHANGED — нет).
         """
         if not self._wait_enabled(button, 10):
+            if check_resume and self._resume_changed(scope):
+                return RESUME_CHANGED
             return f"кнопка {label} неактивна"
         self._pause()
+        if check_resume and self._resume_changed(scope):
+            return RESUME_CHANGED
         log.info(f"  → нажимаю {label}")
         button.click()
         deadline = time.monotonic() + 20
@@ -1066,6 +1082,17 @@ class Responder:
         if shown is not None and self._is_target(shown, target):
             if self.choice is not None:
                 log.info("  ✓ это и есть подобранное резюме — оставляю")
+            self.confirmed = target
+            return None
+        if not self.cfg.auto_select_resume:  # выбор выключен (#31): резюме в окне не трогаем
+            log.info(f"  в окне не то резюме (нужно «{short(target.title or target.id)}»), а выбирать его в окне "
+                     "выключено (auto_select_resume = false)")
+            if self.cfg.skip_on_resume_mismatch:
+                return "в окне отклика другое резюме, а выбор резюме выключен (auto_select_resume)", False
+            if self.picker is not None:
+                self.used = self.picker.by_title(shown) if shown else None
+            log.info("  откликаюсь с тем резюме, что выбрано в окне (skip_on_resume_mismatch = false)"
+                     + (f": «{short(self.used.title)}» — письмо по нему" if self.used is not None else ""))
             return None
         what = "подобранное под вакансию" if self.choice is not None else "из ссылки на резюме / ссылки поиска"
         log.info(f"  → в окне не то резюме — выбираю {what}: «{short(target.title or target.id)}»")
@@ -1081,6 +1108,7 @@ class Responder:
         now = self._shown_resume(scope)
         if error is None and (now is None or self._is_target(now, target)):
             log.success(f"  ✓ резюме выбрано: «{short(target.title)}»")
+            self.confirmed = target
             return None
         error = error or f"в окне осталось «{short(now or '?')}»"
         log.warning(f"  ! не удалось выбрать резюме «{short(target.title or target.id)}»: {error}")
@@ -1092,6 +1120,20 @@ class Responder:
         log.info("  откликаюсь с тем резюме, что выбрано в окне (skip_on_resume_mismatch = false)"
                  + (f": «{short(self.used.title)}» — письмо по нему" if self.used is not None else ""))
         return None
+
+    def _resume_changed(self, scope: Locator | Page) -> bool:
+        """Перед «Откликнуться»: в окне уже не то резюме, которое выбрали и сверили (hh мог сбросить выбор, пока
+        писалось письмо). Проверяем, только если пропускать несовпадение включено (skip_on_resume_mismatch) и в окне
+        видно название; иначе отклик уходит как есть."""
+        target = self.confirmed
+        if target is None or not self.cfg.skip_on_resume_mismatch:
+            return False
+        shown = self._shown_resume(scope)
+        if shown is None or self._is_target(shown, target):
+            return False
+        log.warning(f"  ! перед «Откликнуться» в окне другое резюме: «{short(shown)}» вместо «{short(target.title)}» "
+                    "— hh сбросил выбор; вакансию пропускаю до следующего запуска")
+        return True
 
     def _is_target(self, title: str, target: MyResume) -> bool:
         """В окне — нужное резюме. Если названия вложены друг в друга («Python-разработчик» и «Senior
@@ -1122,6 +1164,8 @@ class Responder:
             # у карточки-кнопки список есть — ждём его; у простой надписи (резюме одно) — недолго, на всякий случай
             deadline = time.monotonic() + (RESUME_LIST_WAIT if button else 3)
             while not self._resume_list_shown():
+                if captcha_shown(self.page):  # hh попросил капчу вместо списка — решит человек, вакансия заново
+                    raise CaptchaShown()
                 if time.monotonic() > deadline:
                     self._no_list = not button
                     return "список «Резюме для отклика» не открылся" if button else NO_RESUME_LIST
@@ -1142,6 +1186,7 @@ class Responder:
             target.title = item["title"]  # название из списка hh — точное: по нему сверяем окно и пишем журнал
         if item["checked"]:
             log.info("  в списке оно уже отмечено")
+            self.confirmed = target
             self._close_resume_list(scope)
             return None
         option = self._option(item["id"])
@@ -1156,6 +1201,8 @@ class Responder:
         deadline = time.monotonic() + 4
         checked = False
         while time.monotonic() < deadline:
+            if captcha_shown(self.page):
+                raise CaptchaShown()
             if self._visible(self.page.locator(S.HIDDEN_RESUME_WARNING)):
                 return HIDDEN_RESUME
             now = self._resume_list()

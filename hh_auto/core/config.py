@@ -380,6 +380,8 @@ class Config:
     watch: Watch = field(default_factory=Watch)
     dream: Dream = field(default_factory=Dream)
     stats: StatsSettings = field(default_factory=StatsSettings)
+    # hh подставил в окно отклика другое резюме — выбрать нужное в списке «Резюме для отклика» (#31). Выключено —
+    # резюме в окне не трогаем: пропуск или отклик с ним решает skip_on_resume_mismatch
     auto_select_resume: bool = True
 
     @property

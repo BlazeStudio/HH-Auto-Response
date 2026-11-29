@@ -139,13 +139,33 @@ function resumeCell(owner, vacancyId) {
 function bindResumeCell(owner) {
   const cell = owner.querySelector('[data-qa="resume-cell"]');
   if (!cell) return;
+  const vacancyId = cell.dataset.vacancy;
+  // hh сбрасывает резюме, пока пишется письмо (RESUME_REVERTS): выбранное возвращается к первому
+  if (RESUME_REVERTS.includes(vacancyId)) owner.addEventListener('input', (event) => {
+    if (event.target.matches('[data-qa="vacancy-response-popup-form-letter-input"]')) {
+      pickResume(owner, vacancyId, RESUMES[0].id);
+    }
+  });
   // скрытая копия списка, как в настоящей странице hh: её выбирать нельзя
   const copy = document.createElement('div');
   copy.style.display = 'none';
   copy.innerHTML = RESUMES.map((r) => `<label><input type="radio" value="${r.id}">
     <div data-qa="resume-title">${r.title}</div></label>`).join('');
   owner.appendChild(copy);
-  cell.onclick = () => (RESUME_LIST === 'sheet' ? resumeSheet : resumeSelect)(owner, cell.dataset.vacancy);
+  cell.onclick = () => {
+    // капча вместо списка (CAPTCHA_ON_RESUME) — один раз на вакансию; «человек» решает её за CAPTCHA_MS
+    if (CAPTCHA_ON_RESUME.includes(vacancyId) && !sessionStorage.getItem(`captcha-${vacancyId}`)) {
+      sessionStorage.setItem(`captcha-${vacancyId}`, '1');
+      const captcha = document.createElement('div');
+      captcha.setAttribute('role', 'dialog');
+      captcha.className = 'dlg';
+      captcha.innerHTML = '<div data-qa="account-captcha-input">Введите символы с картинки</div>';
+      document.body.appendChild(captcha);
+      setTimeout(() => captcha.remove(), typeof CAPTCHA_MS === 'undefined' ? 3000 : CAPTCHA_MS);
+      return;
+    }
+    (RESUME_LIST === 'sheet' ? resumeSheet : resumeSelect)(owner, vacancyId);
+  };
 }
 function pickResume(owner, vacancyId, id) {
   owner.dataset.resume = id;
@@ -452,6 +472,8 @@ class MockHh:
         self.shown_title = ""  # одно резюме: какое название hh показывает в окне отклика (выбрать не из чего)
         # вид списка резюме: "select" — выпадающий список (широкое окно, как у hh обычно), "sheet" — шторка
         self.resume_list = "select"
+        self.resume_reverts: set[str] = set()  # вакансии, где hh сбрасывает резюме, пока пишется письмо
+        self.captcha_on_resume: set[str] = set()  # вакансии, где щелчок по резюме в окне показывает капчу (раз)
         self.chats = chats if chats is not None else default_chats()
         self.sent: list[dict] = []  # что ушло работодателям с откликами
         self.chat_sent: list[dict] = []  # что ушло в чаты
@@ -542,7 +564,9 @@ class MockHh:
                 f"const HIDDEN = {json.dumps(sorted(self.hidden_resumes))};\n"
                 f"const SHEET_STAYS = {json.dumps(sorted(self.sheet_stays))};\n"
                 f"const SHOWN_TITLE = {json.dumps(self.shown_title, ensure_ascii=False)};\n"
-                f"const RESUME_LIST = {json.dumps(self.resume_list)};\n{_RESUME_JS}")
+                f"const RESUME_LIST = {json.dumps(self.resume_list)};\n"
+                f"const RESUME_REVERTS = {json.dumps(sorted(self.resume_reverts))};\n"
+                f"const CAPTCHA_ON_RESUME = {json.dumps(sorted(self.captcha_on_resume))};\n{_RESUME_JS}")
 
     def _state(self, cards: list[dict], total: int) -> str:
         now = datetime.now().isoformat(timespec="seconds")

@@ -361,6 +361,10 @@ def load(page, cfg, root: Path, need_text: bool,
     for resume in targets:
         log.info(f"    «{short(resume.title)}» ← {', '.join(resume.words)}")
     log.info(f"  по умолчанию (в названии нет слов из правил): «{short(default.title)}» — {source}")
+    if not getattr(cfg, "auto_select_resume", True):
+        log.warning("  ! выбор резюме в окне отклика выключен (auto_select_resume = false): подобранное резюме в окне "
+                    "не отмечается — отклик уйдёт с тем, что подставил hh, или вакансия пропустится "
+                    "(skip_on_resume_mismatch)")
     idle = [r for r in mine if r.id not in {t.id for t in targets} | {default.id}]
     if idle:
         log.info("  не участвуют в подборе: " + "; ".join(f"«{short(r.title, 50)}»" for r in idle))

@@ -187,6 +187,18 @@ def part_resumes_settings() -> None:
     settings.widgets[("resumes", "enabled")][1].deselect()
     settings.save()
     pump(0.3)
+    # выбор резюме в окне отклика (#31): на вкладке «Поиск», включён, сохраняется
+    key = ("", "auto_select_resume")
+    switch = settings.widgets[key][1]
+    check("резюме: «выбирать нужное резюме» — на вкладке «Поиск», включено",
+          settings.field_tab[key] == "Поиск" and switch.get() == 1, (settings.field_tab.get(key), switch.get()))
+    switch.deselect()
+    settings.save()
+    pump(0.3)
+    check("резюме: «выбирать нужное резюме» выключается", load_config(HOME / "config.toml").auto_select_resume is False)
+    switch.select()
+    settings.save()
+    pump(0.3)
 
 
 def part_chat_id() -> None:
