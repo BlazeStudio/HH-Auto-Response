@@ -380,6 +380,7 @@ class Config:
     watch: Watch = field(default_factory=Watch)
     dream: Dream = field(default_factory=Dream)
     stats: StatsSettings = field(default_factory=StatsSettings)
+    auto_select_resume: bool = True
 
     @property
     def resume_id(self) -> str | None:
@@ -391,7 +392,7 @@ class Config:
         return parse_qs(urlparse(self.search_url).query).get("resume", [None])[0]
 
 
-TOP_KEYS = ("search_url", "resume_url", "skip_on_resume_mismatch")
+TOP_KEYS = ("search_url", "resume_url", "auto_select_resume", "skip_on_resume_mismatch")
 
 
 def config_values(cfg: Config) -> dict[str, dict]:
@@ -513,6 +514,7 @@ def load_config(path: Path, check_search_url: bool = True) -> Config:
     cfg = Config(
         search_url=raw.pop("search_url", "").strip(),
         resume_url=raw.pop("resume_url", "").strip(),
+        auto_select_resume=raw.pop("auto_select_resume", True),
         skip_on_resume_mismatch=raw.pop("skip_on_resume_mismatch", True),
         search=section(Search, "search"),
         resumes=section(Resumes, "resumes"),
